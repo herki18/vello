@@ -13,6 +13,7 @@ wdth = "wdth"
 canva = "canva"
 ArthurCose = "ArthurCose"
 ba = "ba"
+loca = "loca"
 
 # Match Inside a Word - Case Insensitive
 [default.extend-words]
