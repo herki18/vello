@@ -100,7 +100,7 @@ impl<'a, 'b> ColrPainter<'a, 'b> {
     fn get_outline(&mut self, glyph_id: GlyphId) -> Option<CachedOutline<'_>> {
         let outline_glyph = self.outline_glyphs.get(glyph_id)?;
 
-        Some(self.outline_cache.get_or_insert(
+        self.outline_cache.get_or_insert(
             glyph_id.to_u32(),
             self.colr_glyph.font_info,
             self.colr_glyph.font_info.upem,
@@ -108,7 +108,7 @@ impl<'a, 'b> ColrPainter<'a, 'b> {
             VarLookupKey::new(self.colr_glyph.location.coords()),
             &outline_glyph,
             None,
-        ))
+        )
     }
 
     fn palette_index_to_color(&self, palette_index: u16, alpha: f32) -> Option<AlphaColor<Srgb>> {
@@ -119,7 +119,8 @@ impl<'a, 'b> ColrPainter<'a, 'b> {
                 .cpal()
                 .ok()?
                 .color_records_array()?
-                .ok()?[palette_index as usize];
+                .ok()?
+                .get(palette_index as usize)?;
 
             Some(
                 AlphaColor::from_rgba8(color.red, color.green, color.blue, color.alpha)
@@ -228,13 +229,15 @@ pub(crate) struct ColrGlyphInfo {
     pub(crate) has_non_default_blend: bool,
 }
 
+/// Returns `None` if the outline of a clip is missing or can't be decoded. What it clips can't be
+/// painted then, as it would cover the whole area of the glyph.
 pub(crate) fn get_colr_info<'a, 'b>(
     font_ref: &'a FontRef<'a>,
     color_glyph: &skrifa::color::ColorGlyph<'a>,
     location: LocationRef<'a>,
     outline_cache: &'a mut OutlineCacheSession<'b>,
     font_info: FontInfo,
-) -> ColrGlyphInfo {
+) -> Option<ColrGlyphInfo> {
     let mut extractor = GlyphInfoExtractor::new(font_ref, location, outline_cache, font_info);
     let _ = color_glyph.paint(location, &mut extractor);
     extractor.finish()
@@ -245,6 +248,7 @@ struct GlyphInfoExtractor<'a, 'b> {
     clip_stack: Vec<Rect>,
     coarse_bbox: Option<Rect>,
     has_non_default_blend: bool,
+    has_unavailable_outline: bool,
     outline_glyphs: OutlineGlyphCollection<'a>,
     outline_cache: &'a mut OutlineCacheSession<'b>,
     location: LocationRef<'a>,
@@ -263,6 +267,7 @@ impl<'a, 'b> GlyphInfoExtractor<'a, 'b> {
             clip_stack: Vec::new(),
             coarse_bbox: None,
             has_non_default_blend: false,
+            has_unavailable_outline: false,
             outline_glyphs: font_ref.outline_glyphs(),
             outline_cache,
             location,
@@ -294,7 +299,7 @@ impl<'a, 'b> GlyphInfoExtractor<'a, 'b> {
     fn get_outline(&mut self, glyph_id: GlyphId) -> Option<CachedOutline<'_>> {
         let outline_glyph = self.outline_glyphs.get(glyph_id)?;
 
-        Some(self.outline_cache.get_or_insert(
+        self.outline_cache.get_or_insert(
             glyph_id.to_u32(),
             self.font_info,
             self.font_info.upem,
@@ -302,14 +307,14 @@ impl<'a, 'b> GlyphInfoExtractor<'a, 'b> {
             VarLookupKey::new(self.location.coords()),
             &outline_glyph,
             None,
-        ))
+        )
     }
 
-    fn finish(self) -> ColrGlyphInfo {
-        ColrGlyphInfo {
+    fn finish(self) -> Option<ColrGlyphInfo> {
+        (!self.has_unavailable_outline).then_some(ColrGlyphInfo {
             bbox: self.coarse_bbox,
             has_non_default_blend: self.has_non_default_blend,
-        }
+        })
     }
 }
 
@@ -506,6 +511,7 @@ impl ColorPainter for GlyphInfoExtractor<'_, '_> {
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
         let outline_bbox = {
             let Some(outline) = self.get_outline(glyph_id) else {
+                self.has_unavailable_outline = true;
                 return;
             };
             outline.bbox

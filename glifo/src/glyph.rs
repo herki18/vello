@@ -106,6 +106,10 @@ pub enum GlyphSkipReason {
     UnsupportedBitmapFormat,
     /// The glyph's PNG bitmap data could not be decoded.
     BitmapDecodeFailed,
+    /// The outline of the glyph, or of one of its color layers, could not be decoded.
+    OutlineDecodeFailed,
+    /// The font has no valid `head` table, without which none of its glyphs can be scaled.
+    InvalidHeadTable,
     /// No renderable color, bitmap, or outline representation was found.
     NoRenderableRepresentation,
 }
@@ -328,7 +332,7 @@ pub(crate) struct FontInfo {
     pub(crate) id: u64,
     /// Index of the font within the font data.
     pub(crate) index: u32,
-    /// Font units per em.
+    /// Font units per em, or zero if the font has no valid `head` table.
     pub(crate) upem: f32,
 }
 
@@ -545,6 +549,18 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         } else {
             Style::Fill
         };
+
+        let mut first_skipped = None;
+        let mut skipped_count = 0;
+        let mut skip = |index, glyph, reason| {
+            first_skipped.get_or_insert(SkippedGlyph {
+                index,
+                glyph,
+                reason,
+            });
+            skipped_count += 1;
+        };
+
         let paint = self.prepared_run.paint;
         let font_ref = self.prepared_run.font.as_skrifa();
 
@@ -600,9 +616,12 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                 Some(BitmapFormat::Sbix | BitmapFormat::Cbdt)
             );
 
-        let mut first_skipped = None;
-        let mut skipped_count = 0;
         for (index, glyph) in self.glyph_iterator.clone().enumerate() {
+            if font_info.upem == 0.0 {
+                skip(index, glyph, GlyphSkipReason::InvalidHeadTable);
+                continue;
+            }
+
             // TODO: Add a mechanism such that glyphs that are completely outside of the viewport
             // (especially for more expensive COLR glyphs), we don't do any processing in the
             // first place and cull them.
@@ -655,7 +674,7 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             // ── COLR Glyphs ───────────────────────────────────────────
             if let Some(color_glyph) = color_glyphs.get(glyph_id) {
                 let location = LocationRef::new(normalized_coords);
-                let metrics = calculate_colr_metrics(
+                let Some(metrics) = calculate_colr_metrics(
                     draw_props.font_size,
                     draw_props,
                     glyph,
@@ -664,7 +683,10 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                     location,
                     &mut outline_cache_session,
                     font_info,
-                );
+                ) else {
+                    skip(index, glyph, GlyphSkipReason::OutlineDecodeFailed);
+                    continue;
+                };
                 let outline_transform = calculate_colr_transform(&metrics);
 
                 // COLR glyphs are never hinted and have no sub-pixel offset;
@@ -868,16 +890,11 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
             let Some(outline) = outlines.get(glyph_id) else {
                 let reason = bitmap_unavailable_reason
                     .unwrap_or(GlyphSkipReason::NoRenderableRepresentation);
-                first_skipped.get_or_insert(SkippedGlyph {
-                    index,
-                    glyph,
-                    reason,
-                });
-                skipped_count += 1;
+                skip(index, glyph, reason);
                 continue;
             };
 
-            let glyph_type = create_outline_glyph(
+            let Some(glyph_type) = create_outline_glyph(
                 glyph.id,
                 font_info,
                 &mut outline_cache_session,
@@ -887,7 +904,12 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                 &outline,
                 hinting_instance,
                 normalized_coords,
-            );
+            ) else {
+                let reason =
+                    bitmap_unavailable_reason.unwrap_or(GlyphSkipReason::OutlineDecodeFailed);
+                skip(index, glyph, reason);
+                continue;
+            };
 
             let relative_paint_transform = outline_draw_transform.inverse() * scene_paint_transform;
 
@@ -1030,12 +1052,16 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
         exclusions.clear();
 
         for glyph in self.glyph_iterator.clone() {
+            if font_info.upem == 0.0 {
+                break;
+            }
+
             // TODO: skip ink for color and bitmap glyphs
             let Some(outline) = outlines.get(GlyphId::new(glyph.id)) else {
                 continue;
             };
 
-            let cached = outline_cache_session.get_or_insert(
+            let Some(cached) = outline_cache_session.get_or_insert(
                 glyph.id,
                 font_info,
                 scale_props.cache_size,
@@ -1043,7 +1069,9 @@ impl<'a, 'b, Glyphs: Iterator<Item = Glyph> + Clone> GlyphRunRenderer<'a, 'b, Gl
                 var_key,
                 &outline,
                 hinting_instance,
-            );
+            ) else {
+                continue;
+            };
 
             let glyph_dy = f64::from(glyph.y) - f64::from(baseline_y);
             let band_y0 = layout_y0 - glyph_dy;
@@ -1396,7 +1424,7 @@ fn create_outline_glyph<'a>(
     outline_glyph: &skrifa::outline::OutlineGlyph<'a>,
     hinting_instance: Option<&HintingInstance>,
     normalized_coords: &[skrifa::instance::NormalizedCoord],
-) -> GlyphType<'a> {
+) -> Option<GlyphType<'a>> {
     let cached = outline_cache.get_or_insert(
         glyph_id,
         font_info,
@@ -1405,13 +1433,13 @@ fn create_outline_glyph<'a>(
         VarLookupKey::new(normalized_coords),
         outline_glyph,
         hinting_instance,
-    );
+    )?;
 
-    GlyphType::Outline(GlyphOutline {
+    Some(GlyphType::Outline(GlyphOutline {
         path: Arc::clone(cached.path),
         bbox: cached.bbox,
         scale,
-    })
+    }))
 }
 
 struct GlyphScaleProperties {
@@ -1600,6 +1628,8 @@ struct ColrMetrics {
 ///
 /// This computes the intermediate values needed for both creating the `GlyphColr`
 /// and calculating its positioning transform.
+///
+/// Returns `None` if the glyph can't be painted, see [`get_colr_info`].
 fn calculate_colr_metrics<'a>(
     font_size: f32,
     draw_props: DrawProps,
@@ -1609,7 +1639,7 @@ fn calculate_colr_metrics<'a>(
     location: LocationRef<'a>,
     outline_cache: &mut OutlineCacheSession<'_>,
     font_info: FontInfo,
-) -> ColrMetrics {
+) -> Option<ColrMetrics> {
     // The scale factor we need to apply to scale from font units to our font size.
     let font_size_scale = (font_size / font_info.upem) as f64;
     let transform = draw_props.positioned_transform(glyph);
@@ -1623,7 +1653,7 @@ fn calculate_colr_metrics<'a>(
     };
 
     // TODO: Cache this across frames.
-    let colr_info = get_colr_info(font_ref, color_glyph, location, outline_cache, font_info);
+    let colr_info = get_colr_info(font_ref, color_glyph, location, outline_cache, font_info)?;
     // First try to get the clip bbox from the COLR table, as this one has the highest priority.
     let clip_box = color_glyph
         .bounding_box(location, Size::unscaled())
@@ -1648,14 +1678,14 @@ fn calculate_colr_metrics<'a>(
         scaled_bbox = scaled_bbox.inflate(2.0, 2.0);
     }
 
-    ColrMetrics {
+    Some(ColrMetrics {
         transform,
         scaled_bbox,
         scale_factor_x,
         scale_factor_y,
         font_size_scale,
         has_non_default_blend: colr_info.has_non_default_blend,
-    }
+    })
 }
 
 /// Calculate transform for COLR glyphs.
@@ -1960,8 +1990,7 @@ fn prepare_glyph_run<'a>(run: GlyphRun<'a>, hint_cache: &'a mut HintCache) -> Pr
         .font
         .as_skrifa()
         .head()
-        .map(|h| h.units_per_em())
-        .unwrap()
+        .map_or(0, |h| h.units_per_em())
         .into();
     let font_info = FontInfo {
         id: run.font.data.id(),
@@ -2231,6 +2260,7 @@ impl<'a> OutlineCacheSession<'a> {
         }
     }
 
+    /// Returns `None`, and caches nothing, if the outline can't be decoded.
     pub(crate) fn get_or_insert(
         &mut self,
         glyph_id: u32,
@@ -2240,7 +2270,7 @@ impl<'a> OutlineCacheSession<'a> {
         var_key: VarLookupKey<'_>,
         outline_glyph: &skrifa::outline::OutlineGlyph<'_>,
         hinting_instance: Option<&HintingInstance>,
-    ) -> CachedOutline<'_> {
+    ) -> Option<CachedOutline<'_>> {
         let key = OutlineKey {
             glyph_id,
             font_id: font_info.id,
@@ -2258,10 +2288,10 @@ impl<'a> OutlineCacheSession<'a> {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().serial = self.serial;
                 let entry = entry.into_mut();
-                CachedOutline {
+                Some(CachedOutline {
                     path: &entry.path,
                     bbox: entry.bbox,
-                }
+                })
             }
             Entry::Vacant(entry) => {
                 // Pop a drawing buffer from the free list (or create a new one).
@@ -2274,7 +2304,10 @@ impl<'a> OutlineCacheSession<'a> {
                 };
 
                 drawing_buf.reuse();
-                outline_glyph.draw(draw_settings, &mut drawing_buf).unwrap();
+                if outline_glyph.draw(draw_settings, &mut drawing_buf).is_err() {
+                    self.free_list.push(drawing_buf);
+                    return None;
+                }
                 if embolden.amount != Diagonal2::new(0.0, 0.0) {
                     drawing_buf.path = kurbo::expand_path(
                         &drawing_buf.path,
@@ -2292,10 +2325,10 @@ impl<'a> OutlineCacheSession<'a> {
                     self.serial,
                 ));
                 *self.cached_count += 1;
-                CachedOutline {
+                Some(CachedOutline {
                     path: &entry.path,
                     bbox: entry.bbox,
-                }
+                })
             }
         }
     }
@@ -2514,11 +2547,13 @@ fn x_y_advances(transform: &Affine) -> (Vec2, Vec2) {
 mod tests {
     use super::*;
     use crate::atlas::AtlasConfig;
+    use crate::color::{AlphaColor, Srgb};
     use crate::interface::{DrawSink, GlyphRenderer};
     use crate::peniko::BlendMode;
     use crate::peniko::Blob;
     use alloc::sync::Arc;
     use core::cell::{Cell, RefCell};
+    use core::ops::Range;
     use vello_common::draw::{Clip, DrawShape, StrokeDraw};
     use vello_common::paint::{BrushRef, ImageId, ImageSource};
 
@@ -2531,6 +2566,9 @@ mod tests {
     const NOTO_CBTF_FONT: &[u8] =
         include_bytes!("../../assets/noto_color_emoji/NotoColorEmoji-CBTF-Subset.ttf");
     const SBIX_FONT: &[u8] = include_bytes!("../../assets/sbix/sbix.ttf");
+    const SBIX_CFF_FONT: &[u8] = include_bytes!("../../assets/sbix/sbix.otf");
+    const TWEMOJI_COLR_FONT: &[u8] =
+        include_bytes!("../../assets/twemoji_mozilla/Twemoji.Mozilla-Subset.ttf");
 
     #[derive(Clone, Copy)]
     enum TestGlyphKind {
@@ -2541,10 +2579,11 @@ mod tests {
     }
 
     /// Draws nothing, but records where rectangles (and so bitmap glyphs) are filled, and with
-    /// which pixmaps.
+    /// which colors and pixmaps.
     #[derive(Default)]
     struct TestRenderer {
         filled_rects: Vec<(Affine, Rect)>,
+        painted_colors: Vec<AlphaColor<Srgb>>,
         painted_pixmaps: Vec<Arc<Pixmap>>,
     }
 
@@ -2575,6 +2614,9 @@ mod tests {
                 return;
             };
             self.filled_rects.push((draw.transform, rect));
+            if let BrushRef::Solid(color) = draw.paint.brush {
+                self.painted_colors.push(color);
+            }
             if let BrushRef::Image(image) = draw.paint.brush
                 && let ImageSource::Pixmap(pixmap) = &image.image.image
             {
@@ -2805,6 +2847,271 @@ mod tests {
         };
         assert_eq!(inserted, uncached);
         assert_eq!(cached, uncached);
+    }
+
+    /// Damages fonts by editing their bytes.
+    struct DamagedFont(Vec<u8>);
+
+    impl DamagedFont {
+        fn new(bytes: &[u8]) -> Self {
+            Self(bytes.to_vec())
+        }
+
+        /// The range of the table record of `tag`, and the range of the table.
+        fn table(&self, tag: [u8; 4]) -> (Range<usize>, Range<usize>) {
+            let read_u32 =
+                |at: usize| u32::from_be_bytes(self.0[at..at + 4].try_into().unwrap()) as usize;
+            let record = (12..).step_by(16).find(|at| self.0[*at..*at + 4] == tag);
+            let record = record.unwrap();
+            let offset = read_u32(record + 8);
+            (record..record + 16, offset..offset + read_u32(record + 12))
+        }
+
+        fn remove_table(mut self, tag: [u8; 4]) -> Self {
+            let (record, _) = self.table(tag);
+            self.0[record][..4].copy_from_slice(b"none");
+            self
+        }
+
+        fn write(mut self, tag: [u8; 4], offset: usize, bytes: &[u8]) -> Self {
+            let (_, table) = self.table(tag);
+            self.0[table][offset..offset + bytes.len()].copy_from_slice(bytes);
+            self
+        }
+
+        /// Turn the glyphs in `glyf` into composites of themselves, which can't be decoded.
+        fn break_glyf_outlines(mut self) -> Self {
+            let (_, glyf) = self.table(*b"glyf");
+            let font = FontRef::new(&self.0).unwrap();
+            let loca = font.loca(None).unwrap();
+            let glyphs: Vec<_> = (0..loca.len())
+                .filter_map(|id| Some((id, loca.get_raw(id)?, loca.get_raw(id + 1)?)))
+                .filter(|(_, start, end)| end - start >= 16)
+                .map(|(id, start, _)| (id as u16, glyf.start + start as usize))
+                .collect();
+            for (id, start) in glyphs {
+                self.0[start..start + 2].copy_from_slice(&(-1_i16).to_be_bytes());
+                let [hi, lo] = id.to_be_bytes();
+                self.0[start + 10..start + 16].copy_from_slice(&[0, 0, hi, lo, 0, 0]);
+            }
+            self
+        }
+
+        fn build(self) -> FontData {
+            FontData::new(Blob::new(Arc::new(self.0)), 0)
+        }
+    }
+
+    fn skipped(glyph: Glyph, reason: GlyphSkipReason) -> Result<(), GlyphRenderError> {
+        Err(GlyphRenderError {
+            first_skipped: SkippedGlyph {
+                index: 0,
+                glyph,
+                reason,
+            },
+            skipped_count: 1,
+        })
+    }
+
+    fn assert_nothing_drawn_or_cached(resources: &TestResources) {
+        assert!(resources.renderer.filled_rects.is_empty());
+        assert_eq!(resources.glyph_atlas.len(), 0);
+        assert_eq!(resources.prep_cache.outline_cache.cached_count, 0);
+        assert!(resources.prep_cache.outline_cache.static_map.is_empty());
+    }
+
+    /// Draw a decoration below `glyph` and return the number of its segments.
+    fn decoration_segments(font: &FontData, glyph: Glyph, hint: bool) -> usize {
+        let mut resources = TestResources::default();
+        GlyphRun {
+            font: font.clone(),
+            font_size: 20.0,
+            font_embolden: FontEmbolden::default(),
+            transform: Affine::IDENTITY,
+            paint: PaintRef::default(),
+            glyph_transform: None,
+            normalized_coords: &[],
+            hint,
+            bitmap_provider: None,
+        }
+        .build(
+            core::iter::once(glyph),
+            resources.prep_cache.as_mut(),
+            AtlasCacher::Disabled,
+        )
+        .render_decoration(-50.0..=50.0, 0.0, 5.0, 2.0, 1.0, &mut resources.renderer);
+        resources.renderer.filled_rects.len()
+    }
+
+    fn cff_font_and_glyph() -> (DamagedFont, Glyph) {
+        let glyph_id = FontRef::new(SBIX_CFF_FONT).unwrap().charmap().map('A');
+        let glyph = Glyph {
+            id: glyph_id.unwrap().to_u32(),
+            x: 0.0,
+            y: 0.0,
+        };
+        // Without its bitmaps, the font draws the outlines.
+        let font = DamagedFont::new(SBIX_CFF_FONT).remove_table(*b"sbix");
+        (font, glyph)
+    }
+
+    /// Copies of the CFF font which each have one byte of the `CFF ` table replaced by the
+    /// `callsubr` operator.
+    fn damaged_cff_fonts() -> impl Iterator<Item = FontData> {
+        let (font, _) = cff_font_and_glyph();
+        let (_, cff) = font.table(*b"CFF ");
+        (0..cff.len()).map(move |offset| {
+            DamagedFont(font.0.clone())
+                .write(*b"CFF ", offset, &[10])
+                .build()
+        })
+    }
+
+    #[test]
+    fn damaged_cff_table_does_not_panic() {
+        let (_, glyph) = cff_font_and_glyph();
+        for font in damaged_cff_fonts() {
+            let mut resources = TestResources::default();
+            let result = try_draw_test_glyph(&font, glyph, true, Style::Fill, &mut resources, None);
+            if result.is_err() {
+                assert_nothing_drawn_or_cached(&resources);
+            }
+            decoration_segments(&font, glyph, true);
+        }
+    }
+
+    #[test]
+    fn undecodable_outline_is_skipped() {
+        let (good, glyph) = cff_font_and_glyph();
+        let good = good.build();
+        let bad = damaged_cff_fonts()
+            .find(|font| {
+                let outline = font.as_skrifa().outline_glyphs().get(glyph.id.into());
+                let settings = DrawSettings::unhinted(Size::new(20.0), LocationRef::default());
+                outline.is_some_and(|outline| {
+                    outline.draw(settings, &mut OutlinePath::default()).is_err()
+                })
+            })
+            .unwrap();
+
+        for style in [Style::Fill, Style::Stroke] {
+            let mut resources = TestResources::default();
+            for _ in 0..2 {
+                assert_eq!(
+                    try_draw_test_glyph(&bad, glyph, true, style, &mut resources, None),
+                    skipped(glyph, GlyphSkipReason::OutlineDecodeFailed)
+                );
+            }
+            assert_nothing_drawn_or_cached(&resources);
+
+            // Nothing of the failed outline is left in the buffer, which is used again.
+            draw_test_glyph(&good, glyph, true, style, &mut resources);
+            let mut fresh = TestResources::default();
+            draw_test_glyph(&good, glyph, true, style, &mut fresh);
+            let [reused, fresh] = [&resources, &fresh].map(|resources| {
+                let mut entries = resources.prep_cache.outline_cache.static_map.values();
+                entries.next().unwrap().path.clone()
+            });
+            assert!(!fresh.is_empty());
+            assert_eq!(reused, fresh);
+        }
+
+        assert_eq!(decoration_segments(&good, glyph, false), 2);
+        assert_eq!(decoration_segments(&bad, glyph, false), 1);
+    }
+
+    #[test]
+    fn invalid_head_table_skips_run() {
+        let glyph = test_glyph(&test_font(TestGlyphKind::Outline), TestGlyphKind::Outline);
+
+        for font in [
+            DamagedFont::new(ROBOTO_FONT).remove_table(*b"head"),
+            // `unitsPerEm`
+            DamagedFont::new(ROBOTO_FONT).write(*b"head", 18, &[0, 0]),
+        ] {
+            let font = font.build();
+            for style in [Style::Fill, Style::Stroke] {
+                let mut resources = TestResources::default();
+                assert_eq!(
+                    try_draw_test_glyph(&font, glyph, true, style, &mut resources, None),
+                    skipped(glyph, GlyphSkipReason::InvalidHeadTable)
+                );
+                assert_nothing_drawn_or_cached(&resources);
+            }
+            for hint in [false, true] {
+                assert_eq!(decoration_segments(&font, glyph, hint), 1);
+            }
+        }
+    }
+
+    fn twemoji_glyph() -> Glyph {
+        let font = FontRef::new(TWEMOJI_COLR_FONT).unwrap();
+        let id = (0..font.maxp().unwrap().num_glyphs())
+            .find(|id| font.color_glyphs().get(GlyphId::from(*id)).is_some())
+            .unwrap();
+        Glyph {
+            id: id.into(),
+            x: 0.0,
+            y: 0.0,
+        }
+    }
+
+    #[test]
+    fn colr_palette_index_out_of_range_is_black() {
+        let glyph = twemoji_glyph();
+        // `numColorRecords`
+        let font = DamagedFont::new(TWEMOJI_COLR_FONT)
+            .write(*b"CPAL", 6, &[0, 0])
+            .build();
+
+        for (font, is_black) in [
+            (DamagedFont::new(TWEMOJI_COLR_FONT).build(), false),
+            (font, true),
+        ] {
+            let mut resources = TestResources::default();
+            draw_test_glyph(&font, glyph, false, Style::Fill, &mut resources);
+            let colors = &resources.renderer.painted_colors;
+            assert!(!colors.is_empty());
+            assert_eq!(
+                colors.iter().all(|color| *color == AlphaColor::BLACK),
+                is_black
+            );
+        }
+    }
+
+    /// Without its clip, a layer would be painted as a rectangle.
+    #[test]
+    fn colr_glyph_with_undecodable_clip_is_skipped() {
+        let glyph = twemoji_glyph();
+        let font = DamagedFont::new(TWEMOJI_COLR_FONT)
+            .break_glyf_outlines()
+            .build();
+        let good = DamagedFont::new(TWEMOJI_COLR_FONT).build();
+
+        for atlas_cache_enabled in [false, true] {
+            let mut resources = TestResources::default();
+            assert_eq!(
+                try_draw_test_glyph(
+                    &font,
+                    glyph,
+                    atlas_cache_enabled,
+                    Style::Fill,
+                    &mut resources,
+                    None
+                ),
+                skipped(glyph, GlyphSkipReason::OutlineDecodeFailed)
+            );
+            assert_nothing_drawn_or_cached(&resources);
+
+            draw_test_glyph(
+                &good,
+                glyph,
+                atlas_cache_enabled,
+                Style::Fill,
+                &mut resources,
+            );
+            assert!(!resources.renderer.filled_rects.is_empty());
+        }
     }
 
     fn sbix_font_and_glyph() -> (FontData, Glyph) {
