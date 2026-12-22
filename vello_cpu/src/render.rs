@@ -330,8 +330,12 @@ impl RenderContext {
     pub fn fill_blurred_rounded_rect(&mut self, draw: BlurredRoundedRectDraw<'_>) {
         let shape = &draw.shape;
         let transform = self.path_transform(draw.transform);
-        let Some(encoded) = shape.encode_into(&mut self.encoded_paints, transform, draw.inverted)
-        else {
+        let Some(encoded) = shape.encode_with_corner_radii_into(
+            &mut self.encoded_paints,
+            transform,
+            draw.inverted,
+            draw.corner_radii,
+        ) else {
             return;
         };
 

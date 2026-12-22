@@ -6,7 +6,7 @@
 use crate::blurred_rounded_rect::BlurredRoundedRect;
 use crate::color::palette::css::BLACK;
 use crate::color::{ColorSpaceTag, HueDirection, Srgb, gradient};
-use crate::kurbo::{Affine, Point, Vec2};
+use crate::kurbo::{Affine, Point, RoundedRectRadii, Vec2};
 use crate::math::{FloatExt, compute_erf7};
 use crate::paint::{
     ImageBrushRef, ImageSource, IndexedPaint, PaintHandle, PremulColor, Tint, TintMode,
@@ -894,6 +894,12 @@ pub struct EncodedBlurredRoundedRectangle {
     pub height: f32,
     /// An component for computing the blur effect.
     pub r1: f32,
+    /// The components which depend on the radius of a corner, for the top-left, top-right,
+    /// bottom-right and bottom-left corner.
+    ///
+    /// `None` if all corners have the same radius. Otherwise, each quadrant of the rectangle uses
+    /// the components of its corner instead of `exponent`, `recip_exponent` and `r1`.
+    pub corners: Option<[EncodedBlurredCorner; 4]>,
     /// Whether to paint the inverse (`1 - alpha`) of the blur coverage.
     ///
     /// When `true`, the paint is fully opaque outside the blurred rectangle and fades to
@@ -909,6 +915,17 @@ pub struct EncodedBlurredRoundedRectangle {
     pub y_advance: Vec2,
 }
 
+/// The components for computing the blur effect which depend on the radius of a corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EncodedBlurredCorner {
+    /// See [`EncodedBlurredRoundedRectangle::exponent`].
+    pub exponent: f32,
+    /// See [`EncodedBlurredRoundedRectangle::recip_exponent`].
+    pub recip_exponent: f32,
+    /// See [`EncodedBlurredRoundedRectangle::r1`].
+    pub r1: f32,
+}
+
 impl BlurredRoundedRect {
     /// Encode the rectangle into `paints`.
     pub fn encode_into(
@@ -916,6 +933,17 @@ impl BlurredRoundedRect {
         paints: &mut Vec<EncodedPaint>,
         transform: Affine,
         invert: bool,
+    ) -> Option<PaintHandle> {
+        self.encode_with_corner_radii_into(paints, transform, invert, None)
+    }
+
+    /// Encode the rectangle into `paints`, using `corner_radii` instead of `radius` if it is set.
+    pub fn encode_with_corner_radii_into(
+        &self,
+        paints: &mut Vec<EncodedPaint>,
+        transform: Affine,
+        invert: bool,
+        corner_radii: Option<RoundedRectRadii>,
     ) -> Option<PaintHandle> {
         let rect = {
             // Ensure rectangle has positive width/height.
@@ -939,7 +967,22 @@ impl BlurredRoundedRect {
 
         let width = rect.width() as f32;
         let height = rect.height() as f32;
-        let radius = self.radius.min(0.5 * width.min(height));
+        let max_radius = 0.5 * width.min(height);
+        let corner_radii = corner_radii.map(|radii| {
+            [
+                radii.top_left,
+                radii.top_right,
+                radii.bottom_right,
+                radii.bottom_left,
+            ]
+            .map(|radius| (radius as f32).max(0.0).min(max_radius))
+        });
+        let radius = match corner_radii {
+            None => self.radius.min(max_radius),
+            // `scale` has to be the same for all corners, as the coverage would otherwise jump where
+            // their quadrants meet.
+            Some([a, b, c, d]) => 0.25 * ((a + b) + (c + d)),
+        };
 
         // The approximation's constants are fitted to `erf(x / s)`, a Gaussian with standard
         // deviation `s / √2`, so every term takes `s = std_dev * √2`.
@@ -948,10 +991,25 @@ impl BlurredRoundedRect {
 
         let min_edge = width.min(height);
         let rmax = 0.5 * min_edge;
-        let r0 = radius.hypot(erf_scale * 1.15).min(rmax);
-        let r1 = radius.hypot(erf_scale * 2.0).min(rmax);
+        let encode_corner = |radius: f32| {
+            let r0 = radius.hypot(erf_scale * 1.15).min(rmax);
+            let r1 = radius.hypot(erf_scale * 2.0).min(rmax);
+            let exponent = 2.0 * r1 / r0;
 
-        let exponent = 2.0 * r1 / r0;
+            EncodedBlurredCorner {
+                exponent,
+                recip_exponent: exponent.recip(),
+                r1,
+            }
+        };
+        let EncodedBlurredCorner {
+            exponent,
+            recip_exponent,
+            r1,
+        } = encode_corner(radius);
+        let corners = corner_radii
+            .filter(|radii| radii[1..].iter().any(|radius| *radius != radii[0]))
+            .map(|radii| radii.map(encode_corner));
 
         let recip_erf_scale = erf_scale.recip();
 
@@ -963,7 +1021,6 @@ impl BlurredRoundedRect {
         let w = width + delta.min(0.0);
         let h = height - delta.max(0.0);
 
-        let recip_exponent = exponent.recip();
         let scale = 0.5 * compute_erf7(recip_erf_scale * 0.5 * (w.max(h) - 0.5 * radius));
 
         let encoded = EncodedBlurredRoundedRectangle {
@@ -973,6 +1030,7 @@ impl BlurredRoundedRect {
             height,
             scale,
             r1,
+            corners,
             recip_erf_scale,
             min_edge,
             invert,

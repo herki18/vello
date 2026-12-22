@@ -5,7 +5,7 @@
 
 use crate::blurred_rounded_rect::BlurredRoundedRect;
 use crate::filter_effects::Filter;
-use crate::kurbo::{Affine, BezPath, Rect, Stroke};
+use crate::kurbo::{Affine, BezPath, Rect, RoundedRectRadii, Stroke};
 use crate::mask::Mask;
 use crate::paint::PaintRef;
 use peniko::{BlendMode, Fill};
@@ -208,6 +208,11 @@ impl<'a> StrokeDraw<'a> {
 pub struct BlurredRoundedRectDraw<'a> {
     /// The blurred rounded rectangle.
     pub shape: BlurredRoundedRect,
+    /// The radius of each corner, used instead of `shape.radius`. Negative values are treated as
+    /// zero.
+    ///
+    /// Vello GPU doesn't support this and panics if it is set.
+    pub corner_radii: Option<RoundedRectRadii>,
     /// The path to fill, or `None` to fill the area the blur reaches.
     pub path: Option<&'a BezPath>,
     /// The fill rule of the path.
@@ -229,6 +234,7 @@ impl<'a> BlurredRoundedRectDraw<'a> {
     pub fn new(shape: BlurredRoundedRect) -> Self {
         Self {
             shape,
+            corner_radii: None,
             path: None,
             fill_rule: Fill::NonZero,
             inverted: false,
@@ -236,6 +242,13 @@ impl<'a> BlurredRoundedRectDraw<'a> {
             transform: Affine::IDENTITY,
             mask: None,
         }
+    }
+
+    /// Set the radius of each corner, instead of using `shape.radius` for all of them.
+    #[must_use]
+    pub fn with_corner_radii(mut self, corner_radii: impl Into<RoundedRectRadii>) -> Self {
+        self.corner_radii = Some(corner_radii.into());
+        self
     }
 
     /// Fill `path` instead of the area the blur reaches.

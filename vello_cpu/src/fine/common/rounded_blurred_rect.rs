@@ -8,8 +8,8 @@
 use crate::fine::{NumericVec, PosExt, ShaderResultF32};
 use crate::kurbo::{Point, Vec2};
 use fearless_simd_macros::simd;
-use vello_common::encode::EncodedBlurredRoundedRectangle;
-use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x8, u8x16};
+use vello_common::encode::{EncodedBlurredCorner, EncodedBlurredRoundedRectangle};
+use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x8, mask32x8, u8x16};
 
 #[cfg(not(feature = "std"))]
 use vello_common::kurbo::common::FloatFuncs as _;
@@ -160,17 +160,19 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
         let r = &self.r;
 
         let y = j - r.v1 * r.height;
-        // Equivalent to r.r1 + y.abs() - (r.h * r.v1)
-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
+        let x = i - r.v1 * r.width;
+        let corner = r.corner(self.simd, x, y);
+
+        // Equivalent to corner.r1 + y.abs() - (r.h * r.v1)
+        let y0 = corner.r1 - r.h.mul_sub(r.v1, y.abs());
         let y1 = y0.max(r.v0);
 
-        let x = i - r.v1 * r.width;
-        // Equivalent to r.r1 + x.abs() - (r.w * r.v1)
-        let x0 = r.r1 - r.w.mul_sub(r.v1, x.abs());
+        // Equivalent to corner.r1 + x.abs() - (r.w * r.v1)
+        let x0 = corner.r1 - r.w.mul_sub(r.v1, x.abs());
         let x1 = x0.max(r.v0);
-        let d_pos = p_norm_distance(self.simd, x1, y1, r.exponent, r.recip_exponent);
+        let d_pos = p_norm_distance(self.simd, x1, y1, corner.exponent, corner.recip_exponent);
         let d_neg = x0.max(y0).min(r.v0);
-        let d = d_pos + d_neg - r.r1;
+        let d = d_pos + d_neg - corner.r1;
         let z = r.scale
             * (f32x8::compute_erf7(self.simd, r.recip_erf_scale * (r.min_edge + d))
                 - f32x8::compute_erf7(self.simd, r.recip_erf_scale * d));
@@ -183,8 +185,10 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
 
 #[derive(Debug)]
 struct SimdRoundedBlurredRect<S: Simd> {
-    pub exponent: f32,
-    pub recip_exponent: f32,
+    /// The corner all quadrants use, unless `corners` is set.
+    pub corner: SimdCorner<S>,
+    /// The top-left, top-right, bottom-right and bottom-left corner.
+    pub corners: Option<[SimdCorner<S>; 4]>,
     pub scale: f32x8<S>,
     pub recip_erf_scale: f32x8<S>,
     pub min_edge: f32x8<S>,
@@ -192,7 +196,6 @@ struct SimdRoundedBlurredRect<S: Simd> {
     pub h: f32x8<S>,
     pub width: f32x8<S>,
     pub height: f32x8<S>,
-    pub r1: f32x8<S>,
     pub v0: f32x8<S>,
     pub v1: f32x8<S>,
 }
@@ -204,9 +207,17 @@ impl<S: Simd> SimdRoundedBlurredRect<S> {
         let w = f32x8::splat(s, encoded.w);
         let width = f32x8::splat(s, encoded.width);
         let height = f32x8::splat(s, encoded.height);
-        let r1 = f32x8::splat(s, encoded.r1);
-        let exponent = encoded.exponent;
-        let recip_exponent = encoded.recip_exponent;
+        let corner = SimdCorner::new(
+            s,
+            EncodedBlurredCorner {
+                exponent: encoded.exponent,
+                recip_exponent: encoded.recip_exponent,
+                r1: encoded.r1,
+            },
+        );
+        let corners = encoded
+            .corners
+            .map(|corners| corners.map(|corner| SimdCorner::new(s, corner)));
         let scale = f32x8::splat(s, encoded.scale);
         let min_edge = f32x8::splat(s, encoded.min_edge);
         let recip_erf_scale = f32x8::splat(s, encoded.recip_erf_scale);
@@ -214,8 +225,8 @@ impl<S: Simd> SimdRoundedBlurredRect<S> {
         let v1 = f32x8::splat(s, 0.5);
 
         Self {
-            exponent,
-            recip_exponent,
+            corner,
+            corners,
             scale,
             recip_erf_scale,
             min_edge,
@@ -225,7 +236,51 @@ impl<S: Simd> SimdRoundedBlurredRect<S> {
             h,
             width,
             height,
-            r1,
+        }
+    }
+
+    /// The corner of the quadrant each point is in, relative to the center of the rectangle.
+    #[inline(always)]
+    fn corner(&self, simd: S, x: f32x8<S>, y: f32x8<S>) -> SimdCorner<S> {
+        let Some([top_left, top_right, bottom_right, bottom_left]) = self.corners else {
+            return self.corner;
+        };
+        let is_left = x.simd_lt(self.v0);
+        let is_top = y.simd_lt(self.v0);
+        let top = SimdCorner::select(simd, is_left, top_left, top_right);
+        let bottom = SimdCorner::select(simd, is_left, bottom_left, bottom_right);
+
+        SimdCorner::select(simd, is_top, top, bottom)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SimdCorner<S: Simd> {
+    exponent: f32x8<S>,
+    recip_exponent: f32x8<S>,
+    r1: f32x8<S>,
+}
+
+impl<S: Simd> SimdCorner<S> {
+    #[inline(always)]
+    fn new(simd: S, encoded: EncodedBlurredCorner) -> Self {
+        Self {
+            exponent: f32x8::splat(simd, encoded.exponent),
+            recip_exponent: f32x8::splat(simd, encoded.recip_exponent),
+            r1: f32x8::splat(simd, encoded.r1),
+        }
+    }
+
+    #[inline(always)]
+    fn select(simd: S, mask: mask32x8<S>, if_true: Self, if_false: Self) -> Self {
+        Self {
+            exponent: simd.select_f32x8(mask, if_true.exponent, if_false.exponent),
+            recip_exponent: simd.select_f32x8(
+                mask,
+                if_true.recip_exponent,
+                if_false.recip_exponent,
+            ),
+            r1: simd.select_f32x8(mask, if_true.r1, if_false.r1),
         }
     }
 }
@@ -235,8 +290,8 @@ fn p_norm_distance<S: Simd>(
     simd: S,
     x: f32x8<S>,
     y: f32x8<S>,
-    exponent: f32,
-    recip_exponent: f32,
+    exponent: f32x8<S>,
+    recip_exponent: f32x8<S>,
 ) -> f32x8<S> {
     // Note: In our case, x and y are always >= 0.
 
@@ -263,7 +318,7 @@ trait FloatExt<S: Simd> {
     // explanation of this approximation to the erf function.
     /// Approximate the erf function.
     fn compute_erf7(simd: S, x: Self) -> Self;
-    fn powf(self, x: f32) -> Self;
+    fn powf(self, x: Self) -> Self;
 }
 
 impl<S: Simd> FloatExt<S> for f32x8<S> {
@@ -284,17 +339,190 @@ impl<S: Simd> FloatExt<S> for f32x8<S> {
     }
 
     #[inline]
-    fn powf(mut self, x: f32) -> Self {
+    fn powf(mut self, x: Self) -> Self {
         // TODO: SIMD
-        self[0] = self[0].powf(x);
-        self[1] = self[1].powf(x);
-        self[2] = self[2].powf(x);
-        self[3] = self[3].powf(x);
-        self[4] = self[4].powf(x);
-        self[5] = self[5].powf(x);
-        self[6] = self[6].powf(x);
-        self[7] = self[7].powf(x);
+        self[0] = self[0].powf(x[0]);
+        self[1] = self[1].powf(x[1]);
+        self[2] = self[2].powf(x[2]);
+        self[3] = self[3].powf(x[3]);
+        self[4] = self[4].powf(x[4]);
+        self[5] = self[5].powf(x[5]);
+        self[6] = self[6].powf(x[6]);
+        self[7] = self[7].powf(x[7]);
 
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        BlurredRoundedRect, BlurredRoundedRectDraw, FillDraw, Layer, Pixmap, RenderContext,
+        RenderSettings, Resources,
+    };
+    use alloc::vec::Vec;
+    use vello_common::color::palette::css::BLACK;
+    use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
+    use vello_common::kurbo::{Affine, Point, Rect, RoundedRect, RoundedRectRadii, Shape};
+
+    const SIZE: u16 = 120;
+    const RECT: Rect = Rect::new(24.0, 24.0, 96.0, 96.0);
+    const RADII: RoundedRectRadii = RoundedRectRadii::new(0.0, 10.0, 30.0, 20.0);
+
+    fn alphas(draw: impl FnOnce(&mut RenderContext)) -> Vec<u8> {
+        let settings = RenderSettings {
+            num_threads: 0,
+            ..Default::default()
+        };
+        let mut ctx = RenderContext::new_with(SIZE, SIZE, settings);
+        draw(&mut ctx);
+        ctx.flush();
+        let mut pixmap = Pixmap::new(SIZE, SIZE);
+        ctx.render(&mut pixmap, &mut Resources::new());
+        pixmap.data().iter().map(|pixel| pixel.a).collect()
+    }
+
+    fn shape(radius: f32, std_dev: f32) -> BlurredRoundedRectDraw<'static> {
+        BlurredRoundedRectDraw::new(BlurredRoundedRect {
+            rect: RECT,
+            radius,
+            std_dev,
+            color: BLACK,
+        })
+    }
+
+    fn blurred(draw: BlurredRoundedRectDraw<'_>) -> Vec<u8> {
+        alphas(|ctx| ctx.fill_blurred_rounded_rect(draw))
+    }
+
+    fn max_diff(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    #[test]
+    fn equal_corner_radii_match_radius() {
+        for radius in [0.0, 7.3, 200.0] {
+            for std_dev in [0.0, 3.0, 20.0] {
+                assert_eq!(
+                    blurred(shape(1.0, std_dev).with_corner_radii(f64::from(radius))),
+                    blurred(shape(radius, std_dev)),
+                    "radius {radius}, std_dev {std_dev}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negative_corner_radii_are_zero() {
+        for std_dev in [0.0, 3.0, 60.0] {
+            assert_eq!(
+                blurred(shape(1.0, std_dev).with_corner_radii((-3.0, 0.0, 5.0, f64::NEG_INFINITY))),
+                blurred(shape(1.0, std_dev).with_corner_radii((0.0, 0.0, 5.0, 0.0))),
+                "std_dev {std_dev}"
+            );
+        }
+    }
+
+    /// As long as the blur is small compared to the rectangle, each quadrant looks like the one of
+    /// a rectangle whose corners all have that radius.
+    #[test]
+    fn quadrants_use_the_radius_of_their_corner() {
+        let actual = blurred(shape(0.0, 4.0).with_corner_radii(RADII));
+        let [top_left, top_right, bottom_right, bottom_left] =
+            [0.0, 10.0, 30.0, 20.0].map(|radius| blurred(shape(radius, 4.0)));
+        let size = usize::from(SIZE);
+
+        for (idx, alpha) in actual.iter().enumerate() {
+            let (x, y) = (idx % size, idx / size);
+            let expected = match (x < size / 2, y < size / 2) {
+                (true, true) => &top_left,
+                (false, true) => &top_right,
+                (false, false) => &bottom_right,
+                (true, false) => &bottom_left,
+            };
+            assert_eq!(*alpha, expected[idx], "pixel ({x}, {y})");
+        }
+    }
+
+    /// The corners stay in place when the rectangle is given with its edges swapped, and turn with
+    /// the transform.
+    #[test]
+    fn corners_follow_rect_and_transform() {
+        let expected = blurred(shape(0.0, 6.0).with_corner_radii(RADII));
+
+        let mut swapped = shape(0.0, 6.0).with_corner_radii(RADII);
+        swapped.shape.rect = Rect::new(RECT.x1, RECT.y1, RECT.x0, RECT.y0);
+        assert_eq!(blurred(swapped), expected);
+
+        let half_turn = Affine::rotate_about(core::f64::consts::PI, Point::new(60.0, 60.0));
+        let mut turned = blurred(
+            shape(0.0, 6.0)
+                .with_corner_radii(RADII)
+                .with_transform(half_turn),
+        );
+        turned.reverse();
+        assert!(max_diff(&turned, &expected) <= 1);
+    }
+
+    #[test]
+    fn inverted_corner_radii_complement_coverage() {
+        let path = Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE)).to_path(0.1);
+        let draw = shape(0.0, 6.0).with_corner_radii(RADII).with_path(&path);
+        let sums: Vec<_> = blurred(draw)
+            .into_iter()
+            .zip(blurred(draw.with_inverted(true)))
+            .map(|(alpha, inverted)| u16::from(alpha) + u16::from(inverted))
+            .collect();
+
+        assert!(sums.iter().all(|sum| (254..=256).contains(sum)));
+    }
+
+    /// The largest difference between `draw` and blurring a rounded rectangle with a filter.
+    fn diff_to_filter(draw: BlurredRoundedRectDraw<'_>, radii: impl Into<RoundedRectRadii>) -> u8 {
+        let std_dev = draw.shape.std_dev;
+        let filter =
+            Filter::from_primitive(FilterPrimitive::gaussian_blur(std_dev, EdgeMode::None));
+        let path = RoundedRect::from_rect(RECT, radii).to_path(0.01);
+        let expected = alphas(|ctx| {
+            ctx.push_layer(Layer::default().with_filter(filter), Affine::IDENTITY);
+            ctx.fill(FillDraw::new(&path, BLACK));
+            ctx.pop_layer();
+        });
+
+        max_diff(&blurred(draw), &expected)
+    }
+
+    /// Different radii are approximated as well as a single one.
+    #[test]
+    fn corner_radii_match_gaussian_blur_filter() {
+        for std_dev in [2.0, 4.0, 8.0, 12.0] {
+            let single = [0.0, 10.0, 30.0, 20.0]
+                .map(|radius| diff_to_filter(shape(radius, std_dev), f64::from(radius)))
+                .into_iter()
+                .max()
+                .unwrap();
+            let corners = diff_to_filter(shape(0.0, std_dev).with_corner_radii(RADII), RADII);
+
+            assert!(
+                corners <= single + 1,
+                "std_dev {std_dev}: differs by {corners}, a single radius by {single}"
+            );
+        }
+    }
+
+    #[test]
+    fn corner_radii_have_no_seams() {
+        // Wide enough that the coverage doesn't saturate at the center of the rectangle.
+        let actual = blurred(shape(0.0, 24.0).with_corner_radii((30.0, 0.0, 0.0, 0.0)));
+        let size = usize::from(SIZE);
+        let center = size / 2;
+
+        for i in 0..size {
+            let across_vertical = [i * size + center - 1, i * size + center];
+            let across_horizontal = [(center - 1) * size + i, center * size + i];
+            for [a, b] in [across_vertical, across_horizontal] {
+                assert!(actual[a].abs_diff(actual[b]) <= 1, "seam at {i}");
+            }
+        }
     }
 }

@@ -598,13 +598,17 @@ impl Scene {
     /// # Panics
     ///
     /// Panics if the `blurred_rounded_rect` feature is disabled, the blend mode is destructive or
-    /// a mask is set.
+    /// a mask or corner radii are set.
     #[track_caller]
     pub fn fill_blurred_rounded_rect(&mut self, draw: BlurredRoundedRectDraw<'_>) {
         if !cfg!(feature = "blurred_rounded_rect") {
             panic!("blurred rounded rectangles require the `blurred_rounded_rect` feature");
         }
         assert!(draw.mask.is_none(), "Vello GPU doesn't support masks");
+        assert!(
+            draw.corner_radii.is_none(),
+            "Vello GPU doesn't support a different radius per corner"
+        );
 
         let shape = &draw.shape;
         let transform = self.path_transform(draw.transform);
@@ -837,6 +841,10 @@ mod tests {
     #[cfg(all(feature = "text", feature = "full_image_support"))]
     use glifo::Glyph;
     use vello_common::TextureId;
+    #[cfg(feature = "blurred_rounded_rect")]
+    use vello_common::blurred_rounded_rect::BlurredRoundedRect;
+    #[cfg(feature = "blurred_rounded_rect")]
+    use vello_common::draw::BlurredRoundedRectDraw;
     use vello_common::geometry::RectU16;
     use vello_common::kurbo::{Affine, BezPath, Rect};
     use vello_common::paint::{Image, ImageSource, PaintHandle, PremulColor, TextureRegion};
@@ -845,6 +853,21 @@ mod tests {
     #[cfg(all(feature = "text", feature = "full_image_support"))]
     use vello_common::peniko::{Blob, FontData};
     use vello_common::record::Drawable;
+
+    #[cfg(feature = "blurred_rounded_rect")]
+    #[test]
+    #[should_panic(expected = "Vello GPU doesn't support a different radius per corner")]
+    fn corner_radii_panic() {
+        let shape = BlurredRoundedRect {
+            rect: Rect::new(2.0, 2.0, 8.0, 8.0),
+            radius: 0.0,
+            std_dev: 1.0,
+            color: BLUE,
+        };
+        Scene::new(10, 10).fill_blurred_rounded_rect(
+            BlurredRoundedRectDraw::new(shape).with_corner_radii((0.0, 1.0, 2.0, 3.0)),
+        );
+    }
 
     #[test]
     #[should_panic(
