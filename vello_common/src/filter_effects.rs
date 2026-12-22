@@ -15,6 +15,8 @@
 //!
 //! **Filter Functions:**
 //! - `Blur` - Gaussian blur effect
+//! - `Brightness`, `Contrast`, `Grayscale`, `HueRotate`, `Invert`,
+//!   `Opacity`, `Saturate`, `Sepia` - Color adjustments, lowered to `ColorMatrix`
 //!
 //! **Filter Primitives:**
 //! - `Flood` - Solid color fill
@@ -22,6 +24,7 @@
 //! - `DropShadow` - Drop shadow effect (compound primitive)
 //! - `DropShadowOnly` - Drop shadow effect without the original input
 //! - `Offset` - Translation/shift
+//! - `ColorMatrix` - Matrix-based color transformation (Vello CPU only)
 //!
 //! **Note:** Only linear chains are currently supported.
 //!
@@ -31,12 +34,7 @@
 //! - `FilterGraph` execution - Branching and merging graphs beyond linear chains
 //! - `FilterInputs` - Connecting primitives to create complex effects
 //!
-//! **Filter Functions:**
-//! - `Brightness`, `Contrast`, `Grayscale`, `HueRotate`, `Invert`,
-//!   `Opacity`, `Saturate`, `Sepia`
-//!
 //! **Filter Primitives:**
-//! - `ColorMatrix` - Matrix-based color transformation
 //! - `Composite` - Porter-Duff compositing operations
 //! - `Blend` - Blend mode operations
 //! - `Morphology` - Dilate/erode operations
@@ -75,14 +73,24 @@ impl Filter {
     /// Use this for simple effects like blur, brightness, etc.
     pub fn from_function(function: FilterFunction) -> Self {
         // Convert function to primitive
-        let primitive = match function {
+        let matrix = match function {
             FilterFunction::Blur { radius } => {
-                FilterPrimitive::gaussian_blur(radius, EdgeMode::default())
+                return Self::from_primitive(FilterPrimitive::gaussian_blur(
+                    radius,
+                    EdgeMode::default(),
+                ));
             }
-            _ => unimplemented!("Filter function {:?} not supported", function),
+            FilterFunction::Brightness { amount } => matrices::brightness(amount),
+            FilterFunction::Contrast { amount } => matrices::contrast(amount),
+            FilterFunction::Grayscale { amount } => matrices::grayscale(amount),
+            FilterFunction::HueRotate { angle } => matrices::hue_rotate(angle),
+            FilterFunction::Invert { amount } => matrices::invert(amount),
+            FilterFunction::Opacity { amount } => matrices::opacity(amount),
+            FilterFunction::Saturate { amount } => matrices::saturate(amount),
+            FilterFunction::Sepia { amount } => matrices::sepia(amount),
         };
 
-        Self::from_primitive(primitive)
+        Self::from_primitive(FilterPrimitive::ColorMatrix { matrix })
     }
 
     /// Create a filter system from a filter primitive.
@@ -285,11 +293,6 @@ pub enum FilterFunction {
         /// approximately 3 times this value in each direction.
         radius: f32,
     },
-    //
-    // ============================================================
-    // TODO: The following filter functions are not yet implemented
-    // ============================================================
-    //
     /// Brightness adjustment.
     ///
     /// Adjusts the brightness of the input image using a linear multiplier.
@@ -463,15 +466,15 @@ pub enum FilterPrimitive {
         /// Only [`EdgeMode::None`] is currently supported.
         edge_mode: EdgeMode,
     },
-    //
-    // ============================================================
-    // TODO: The following filter primitives are not yet implemented
-    // ============================================================
-    //
     /// Matrix-based color transformation.
     ///
     /// Applies a 4x5 matrix transformation to colors, allowing arbitrary
     /// color space transformations, hue shifts, and color adjustments.
+    ///
+    /// The matrix is applied to unpremultiplied sRGB colors, without converting them to linear
+    /// RGB, and each resulting channel is clamped to \[0, 1\].
+    ///
+    /// Vello GPU doesn't support this primitive and panics when rendering it.
     ColorMatrix {
         /// 4x5 color transformation matrix: 4 rows (R,G,B,A) × 5 columns (R,G,B,A,offset).
         /// Each output channel is computed as a linear combination of input channels plus offset.
@@ -487,7 +490,11 @@ pub enum FilterPrimitive {
         /// Vertical offset in pixels. Positive values shift down.
         dy: f32,
     },
-
+    //
+    // ============================================================
+    // TODO: The following filter primitives are not yet implemented
+    // ============================================================
+    //
     /// Composite two inputs using Porter-Duff compositing operations.
     ///
     /// Combines two input images using standard compositing operators
@@ -1145,7 +1152,14 @@ pub enum LightSource {
 ///
 /// These 4x5 matrices are used with the `ColorMatrix` filter primitive.
 /// Each row transforms a color channel: [R, G, B, A, offset].
+///
+/// The functions return the matrices of the CSS filter functions of the same name.
+///
+/// See: <https://www.w3.org/TR/filter-effects-1/#ShorthandEquivalents>
 pub mod matrices {
+    #[cfg(not(feature = "std"))]
+    use crate::kurbo::common::FloatFuncs as _;
+
     /// Identity matrix (no change).
     pub const IDENTITY: [f32; 20] = [
         1.0, 0.0, 0.0, 0.0, 0.0, // Red
@@ -1177,6 +1191,121 @@ pub mod matrices {
         0.272, 0.534, 0.131, 0.0, 0.0, // Blue
         0.0, 0.0, 0.0, 1.0, 0.0, // Alpha
     ];
+
+    /// Multiply each color channel by `amount`.
+    pub fn brightness(amount: f32) -> [f32; 20] {
+        per_channel(amount, 0.0)
+    }
+
+    /// Scale the distance of each color channel from `0.5` by `amount`.
+    pub fn contrast(amount: f32) -> [f32; 20] {
+        per_channel(amount, 0.5 - 0.5 * amount)
+    }
+
+    /// Interpolate between the original colors (`0`) and [`GRAYSCALE`] (`1`).
+    ///
+    /// `amount` is clamped to \[0, 1\].
+    pub fn grayscale(amount: f32) -> [f32; 20] {
+        let s = 1.0 - amount.clamp(0.0, 1.0);
+
+        from_rgb([
+            [
+                0.2126 + 0.7874 * s,
+                0.7152 - 0.7152 * s,
+                0.0722 - 0.0722 * s,
+            ],
+            [
+                0.2126 - 0.2126 * s,
+                0.7152 + 0.2848 * s,
+                0.0722 - 0.0722 * s,
+            ],
+            [
+                0.2126 - 0.2126 * s,
+                0.7152 - 0.7152 * s,
+                0.0722 + 0.9278 * s,
+            ],
+        ])
+    }
+
+    /// Rotate the hue by `degrees`.
+    pub fn hue_rotate(degrees: f32) -> [f32; 20] {
+        let radians = degrees * (core::f32::consts::PI / 180.0);
+        let c = radians.cos();
+        let s = radians.sin();
+
+        from_rgb([
+            [
+                0.213 + c * 0.787 - s * 0.213,
+                0.715 - c * 0.715 - s * 0.715,
+                0.072 - c * 0.072 + s * 0.928,
+            ],
+            [
+                0.213 - c * 0.213 + s * 0.143,
+                0.715 + c * 0.285 + s * 0.140,
+                0.072 - c * 0.072 - s * 0.283,
+            ],
+            [
+                0.213 - c * 0.213 - s * 0.787,
+                0.715 - c * 0.715 + s * 0.715,
+                0.072 + c * 0.928 + s * 0.072,
+            ],
+        ])
+    }
+
+    /// Interpolate between the original colors (`0`) and their inverse (`1`).
+    pub fn invert(amount: f32) -> [f32; 20] {
+        per_channel(1.0 - 2.0 * amount, amount)
+    }
+
+    /// Multiply the alpha channel by `amount`.
+    pub fn opacity(amount: f32) -> [f32; 20] {
+        let mut matrix = IDENTITY;
+        matrix[18] = amount;
+        matrix
+    }
+
+    /// Interpolate between grayscale (`0`) and the original colors (`1`), extrapolating above `1`.
+    pub fn saturate(amount: f32) -> [f32; 20] {
+        let s = amount;
+
+        from_rgb([
+            [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+            [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+        ])
+    }
+
+    /// Interpolate between the original colors (`0`) and [`SEPIA`] (`1`).
+    ///
+    /// `amount` is clamped to \[0, 1\].
+    pub fn sepia(amount: f32) -> [f32; 20] {
+        let s = 1.0 - amount.clamp(0.0, 1.0);
+
+        from_rgb([
+            [0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s],
+            [0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s],
+            [0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s],
+        ])
+    }
+
+    /// Map each color channel `c` to `slope * c + intercept`.
+    fn per_channel(slope: f32, intercept: f32) -> [f32; 20] {
+        let mut matrix = from_rgb([[slope, 0.0, 0.0], [0.0, slope, 0.0], [0.0, 0.0, slope]]);
+        for offset in [4, 9, 14] {
+            matrix[offset] = intercept;
+        }
+        matrix
+    }
+
+    /// Transform the color channels, leaving alpha unchanged.
+    fn from_rgb([r, g, b]: [[f32; 3]; 3]) -> [f32; 20] {
+        [
+            r[0], r[1], r[2], 0.0, 0.0, // Red
+            g[0], g[1], g[2], 0.0, 0.0, // Green
+            b[0], b[1], b[2], 0.0, 0.0, // Blue
+            0.0, 0.0, 0.0, 1.0, 0.0, // Alpha
+        ]
+    }
 }
 
 /// Common convolution kernels.

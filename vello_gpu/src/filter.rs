@@ -407,6 +407,9 @@ impl From<&PreparedFilter> for GpuFilterData {
             PreparedFilter::Flood(f) => GpuFlood::from(f).into(),
             PreparedFilter::GaussianBlur(f) => GpuGaussianBlur::from(f).into(),
             PreparedFilter::DropShadow(f) => GpuDropShadow::from(f).into(),
+            PreparedFilter::ColorMatrix(_) => {
+                unimplemented!("Vello GPU doesn't support color matrix filters")
+            }
         }
     }
 }
@@ -769,6 +772,8 @@ mod tests {
     use crate::target::{LayerTextureId, TextureParity, TextureRegion};
     use vello_common::color::AlphaColor;
     use vello_common::filter::gaussian_blur::{compute_gaussian_kernel, plan_decimated_blur};
+    use vello_common::filter_effects::{Filter, FilterFunction};
+    use vello_common::kurbo::Affine;
 
     fn region(parity: TextureParity) -> TextureRegion {
         TextureRegion {
@@ -853,6 +858,13 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    #[should_panic(expected = "Vello GPU doesn't support color matrix filters")]
+    fn color_matrix_panics() {
+        let filter = Filter::from_function(FilterFunction::Grayscale { amount: 1.0 });
+        FilterContext::default().push(&FilterData::new(filter, Affine::IDENTITY));
     }
 
     #[test]
