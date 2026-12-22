@@ -339,6 +339,33 @@ mod tests {
     use crate::strip_generator::{StripGenerator, StripStorage};
 
     #[test]
+    fn fast_rect_culls_empty_and_offscreen_rects() {
+        const INF: f64 = f64::INFINITY;
+
+        let mut generator = StripGenerator::new(100, 100, Level::baseline());
+        let mut storage = StripStorage::default();
+
+        for rect in [
+            // Empty.
+            Rect::new(10.0, 10.0, 10.0, 20.0),
+            Rect::new(10.0, 10.0, 20.0, 10.0),
+            // Outside of the viewport, on each side.
+            Rect::new(-40.0, 10.0, -20.0, 30.0),
+            Rect::new(10.0, -40.0, 30.0, -20.0),
+            Rect::new(100.0, 10.0, 120.0, 30.0),
+            Rect::new(10.0, 100.0, 30.0, 120.0),
+            // Infinitely far away.
+            Rect::new(-INF, 10.0, -INF, 30.0),
+            Rect::new(10.0, -INF, 30.0, -INF),
+            Rect::new(INF, 10.0, INF, 30.0),
+            Rect::new(10.0, INF, 30.0, INF),
+        ] {
+            generator.generate_filled_rect_fast(&rect, &mut storage, None);
+            assert!(storage.is_empty(), "{rect:?} should not have any strips");
+        }
+    }
+
+    #[test]
     fn reset() {
         let mut generator = StripGenerator::new(100, 100, Level::baseline());
         let mut storage = StripStorage::default();

@@ -44,7 +44,8 @@ pub fn render(level: Level, rect: Rect, strip_buf: &mut Vec<Strip>, alpha_buf: &
 /// are precomputed once and reused across all interior rows.
 #[inline(always)]
 fn render_impl<S: Simd>(s: S, rect: Rect, strip_buf: &mut Vec<Strip>, alpha_buf: &mut Vec<u8>) {
-    if rect.is_zero_area() {
+    // Clamping a rectangle which is infinitely far away leaves it there, with an area of NaN.
+    if rect.is_zero_area() || !rect.is_finite() {
         return;
     }
 
